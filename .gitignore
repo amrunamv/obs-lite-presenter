@@ -1,0 +1,7 @@
+/target/
+/dist/
+**/*.rs.bk
+*.mp4
+*.avi
+*.wav
+*.pdb
