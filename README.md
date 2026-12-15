@@ -1,6 +1,6 @@
 # OBS Lite Presenter (Rust)
 
-Aplikasi perekam layar dan presentasi ringan bergaya OBS Studio yang dibangun menggunakan **Rust** + `eframe`/`egui`, terinspirasi dari [25Dark25/ObsLite].
+Aplikasi perekam layar dan presentasi ringan bergaya OBS Studio yang dibangun menggunakan **Rust** + `eframe`/`egui`.
 
 Dirancang agar tetap ringan di komputer berspesifikasi rendah ("komputer kentang"), cepat dibuka, tanpa dependensi runtime berat seperti Electron/Chromium.
 
