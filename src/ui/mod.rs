@@ -3,7 +3,7 @@ use crate::capture::screen::{list_monitors, MonitorInfo, ScreenCapturer};
 use crate::capture::webcam::{list_webcams, WebcamCapturer, WebcamInfo};
 use crate::compositor::composite_frames;
 use crate::config::{AppConfig, ChromaKeyMode, EncoderPreference, QualityPreset, WebcamShape};
-use crate::recorder::{has_ffmpeg, RecordingSession};
+use crate::recorder::{has_ffmpeg, resolve_writable_output_dir, RecordingSession};
 use crate::types::RgbaFrame;
 use chrono::Local;
 use eframe::egui;
@@ -111,6 +111,12 @@ impl ObsPresenterApp {
             self.config.quality_preset,
         ) {
             Ok(session) => {
+                if let Some(parent) = session.output_path.parent() {
+                    if parent != self.config.output_dir {
+                        self.config.output_dir = parent.to_path_buf();
+                        self.config.save();
+                    }
+                }
                 let _ = self.audio.start_recording_wav(&session.wav_path);
                 let backend = session.backend_label.clone();
                 self.recording = Some(session);
@@ -156,15 +162,15 @@ impl ObsPresenterApp {
             self.set_toast("Belum ada frame untuk screenshot");
             return;
         };
-        if let Err(e) = std::fs::create_dir_all(&self.config.output_dir) {
-            self.set_toast(format!("Gagal buat folder: {}", e));
-            return;
-        }
+        let target_dir = match resolve_writable_output_dir(&self.config.output_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_toast(format!("Gagal buat folder: {}", e));
+                return;
+            }
+        };
         let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let path = self
-            .config
-            .output_dir
-            .join(format!("Screenshot_{}.png", stamp));
+        let path = target_dir.join(format!("Screenshot_{}.png", stamp));
         if let Some(img) =
             image::RgbaImage::from_raw(frame.width, frame.height, frame.data.clone())
         {

@@ -87,17 +87,67 @@ pub struct RecordingSession {
     uses_ffmpeg: bool,
 }
 
+fn test_dir_writable(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".obs_write_probe");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn resolve_writable_output_dir(requested: &Path) -> Result<PathBuf, String> {
+    if test_dir_writable(requested) {
+        return Ok(requested.to_path_buf());
+    }
+
+    let mut fallbacks: Vec<PathBuf> = Vec::new();
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        if let Some(doc) = user_dirs.document_dir() {
+            fallbacks.push(doc.join("OBSLitePresenter"));
+        }
+        fallbacks.push(user_dirs.home_dir().join("OBSLitePresenter"));
+    }
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        fallbacks.push(
+            PathBuf::from(local_app)
+                .join("OBS-Lite-Presenter")
+                .join("Recordings"),
+        );
+    }
+    fallbacks.push(std::env::temp_dir().join("OBS-Lite-Presenter-Recordings"));
+
+    for fb in fallbacks {
+        if test_dir_writable(&fb) {
+            return Ok(fb);
+        }
+    }
+
+    Err(format!(
+        "Tidak ada folder output yang bisa ditulisi (termasuk: {})",
+        requested.display()
+    ))
+}
+
 impl RecordingSession {
     pub fn start(
-        output_dir: &Path,
+        requested_output_dir: &Path,
         width: u32,
         height: u32,
         fps: u32,
         pref: EncoderPreference,
         quality: QualityPreset,
     ) -> Result<Self, String> {
-        std::fs::create_dir_all(output_dir)
-            .map_err(|e| format!("Gagal buat folder output: {}", e))?;
+        let resolved_dir = resolve_writable_output_dir(requested_output_dir)?;
+        let output_dir = resolved_dir.as_path();
 
         let enc_w = ((width / 2) * 2).max(64);
         let enc_h = ((height / 2) * 2).max(64);
@@ -215,7 +265,7 @@ impl RecordingSession {
         } else {
             let avi_path = output_dir.join(format!("Rekaman_{}.avi", stamp));
             let mut writer = MjpegAviWriter::create(&avi_path, enc_w, enc_h, fps)
-                .map_err(|e| format!("Gagal buat file AVI: {}", e))?;
+                .map_err(|e| format!("Gagal buat file AVI ({}): {}", avi_path.display(), e))?;
 
             let worker = thread::Builder::new()
                 .name("avi-recorder".into())
