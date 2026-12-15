@@ -185,15 +185,29 @@ impl RecordingSession {
                 codec,
                 "-pix_fmt",
                 "yuv420p",
-                "-preset",
-                if codec == "libx264" { x264_preset } else { "p4" },
-                "-movflags",
-                "frag_keyframe+empty_moov",
-            ])
-            .arg(&raw_mp4)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            ]);
+
+            match codec {
+                "libx264" => {
+                    cmd.args(["-preset", x264_preset]);
+                }
+                "h264_nvenc" => {
+                    cmd.args(["-preset", "p4"]);
+                }
+                "h264_qsv" => {
+                    cmd.args(["-preset", "veryfast"]);
+                }
+                "h264_amf" => {
+                    cmd.args(["-quality", "speed"]);
+                }
+                _ => {}
+            }
+
+            cmd.args(["-movflags", "frag_keyframe+empty_moov"])
+                .arg(&raw_mp4)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
 
             #[cfg(target_os = "windows")]
             cmd.creation_flags(0x08000000);

@@ -43,9 +43,9 @@ impl MjpegAviWriter {
         w.write_all(&56u32.to_le_bytes())?;
         let us_per_frame = (1_000_000 / fps.max(1)) as u32;
         w.write_all(&us_per_frame.to_le_bytes())?; // dwMicroSecPerFrame
-        w.write_all(&(width * height * 3).to_le_bytes())?; // dwMaxBytesPerSec
+        w.write_all(&(width * height * 3 * fps.max(1)).to_le_bytes())?; // dwMaxBytesPerSec
         w.write_all(&0u32.to_le_bytes())?; // dwPaddingGranularity
-        w.write_all(&0x10u32.to_le_bytes())?; // dwFlags (AVIF_HASINDEX)
+        w.write_all(&0x110u32.to_le_bytes())?; // dwFlags (AVIF_HASINDEX | AVIF_ISINTERLEAVED)
         let total_frames_pos = w.stream_position()?;
         w.write_all(&0u32.to_le_bytes())?; // dwTotalFrames
         w.write_all(&0u32.to_le_bytes())?; // dwInitialFrames
@@ -78,7 +78,10 @@ impl MjpegAviWriter {
         w.write_all(&(width * height * 3).to_le_bytes())?; // dwSuggestedBufferSize
         w.write_all(&10000u32.to_le_bytes())?; // dwQuality
         w.write_all(&0u32.to_le_bytes())?; // dwSampleSize
-        w.write_all(&[0u8; 8])?; // rcFrame
+        w.write_all(&0u16.to_le_bytes())?; // rcFrame.left
+        w.write_all(&0u16.to_le_bytes())?; // rcFrame.top
+        w.write_all(&(width as u16).to_le_bytes())?; // rcFrame.right
+        w.write_all(&(height as u16).to_le_bytes())?; // rcFrame.bottom
 
         // strf (BITMAPINFOHEADER - 40 bytes)
         w.write_all(b"strf")?;
