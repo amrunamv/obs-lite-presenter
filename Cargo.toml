@@ -18,6 +18,9 @@ chrono = "0.4"
 directories = "5.0"
 open = "5.3"
 
+[build-dependencies]
+winres = "0.1"
+
 [profile.release]
 lto = true
 codegen-units = 1

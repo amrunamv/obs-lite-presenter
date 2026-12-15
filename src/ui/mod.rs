@@ -21,6 +21,7 @@ pub struct ObsPresenterApp {
     audio: AudioCapturer,
 
     preview_texture: Option<egui::TextureHandle>,
+    logo_texture: Option<egui::TextureHandle>,
     last_composite: Option<Arc<RgbaFrame>>,
 
     recording: Option<RecordingSession>,
@@ -37,8 +38,18 @@ pub struct ObsPresenterApp {
 }
 
 impl ObsPresenterApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config = AppConfig::load();
+        let logo_texture = image::load_from_memory(include_bytes!("../../assets/logo.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let color_image =
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                cc.egui_ctx
+                    .load_texture("app_logo", color_image, egui::TextureOptions::LINEAR)
+            });
         let monitors = list_monitors();
         let webcams = list_webcams();
         let mics = list_input_devices();
@@ -66,6 +77,7 @@ impl ObsPresenterApp {
             webcam,
             audio,
             preview_texture: None,
+            logo_texture,
             last_composite: None,
             recording: None,
             rec_paused: false,
@@ -267,6 +279,13 @@ impl ObsPresenterApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    if let Some(logo) = &self.logo_texture {
+                        ui.add(
+                            egui::Image::new(logo)
+                                .fit_to_exact_size(egui::vec2(24.0, 24.0))
+                                .corner_radius(4.0),
+                        );
+                    }
                     ui.label(
                         egui::RichText::new("OBS Lite Presenter")
                             .strong()

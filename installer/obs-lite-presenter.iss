@@ -9,6 +9,7 @@ OutputBaseFilename=OBS-Lite-Presenter-InnoSetup
 Compression=lzma2/ultra64
 SolidCompression=yes
 PrivilegesRequired=lowest
+SetupIconFile=..\assets\logo.ico
 
 [Files]
 Source: "..\target\release\obs-lite-presenter.exe"; DestDir: "{app}"; Flags: ignoreversion
