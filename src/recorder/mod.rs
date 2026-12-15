@@ -1,15 +1,18 @@
 pub mod avi;
 
+use crate::capture::audio::{AudioMixerHandle, MIX_SAMPLE_RATE};
 use crate::config::{EncoderPreference, QualityPreset};
 use crate::recorder::avi::MjpegAviWriter;
 use crate::types::RgbaFrame;
 use chrono::Local;
+use hound::{SampleFormat, WavSpec, WavWriter};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -78,15 +81,6 @@ fn test_encoder(codec: &str) -> bool {
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
-pub struct RecordingSession {
-    sender: Option<SyncSender<Arc<RgbaFrame>>>,
-    worker: Option<thread::JoinHandle<()>>,
-    pub output_path: PathBuf,
-    pub wav_path: PathBuf,
-    pub backend_label: String,
-    uses_ffmpeg: bool,
-}
-
 fn test_dir_writable(dir: &Path) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
@@ -137,30 +131,48 @@ pub fn resolve_writable_output_dir(requested: &Path) -> Result<PathBuf, String> 
     ))
 }
 
+pub struct RecordingSession {
+    latest_frame: Arc<Mutex<Arc<RgbaFrame>>>,
+    paused: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+    pub output_path: PathBuf,
+    pub backend_label: String,
+}
+
 impl RecordingSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         requested_output_dir: &Path,
-        width: u32,
-        height: u32,
+        initial_frame: Arc<RgbaFrame>,
         fps: u32,
         pref: EncoderPreference,
         quality: QualityPreset,
+        audio_mixer: AudioMixerHandle,
     ) -> Result<Self, String> {
         let resolved_dir = resolve_writable_output_dir(requested_output_dir)?;
         let output_dir = resolved_dir.as_path();
 
-        let enc_w = ((width / 2) * 2).max(64);
-        let enc_h = ((height / 2) * 2).max(64);
+        let enc_w = ((initial_frame.width / 2) * 2).max(64);
+        let enc_h = ((initial_frame.height / 2) * 2).max(64);
+        let target_fps = fps.max(5);
+        let samples_per_frame = (MIX_SAMPLE_RATE / target_fps) as usize;
 
         let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let wav_path = output_dir.join(format!("Rekaman_{}_audio.wav", stamp));
-
         let use_ffmpeg = pref != EncoderPreference::BuiltinAvi && has_ffmpeg();
-        let (tx, rx) = mpsc::sync_channel::<Arc<RgbaFrame>>(8);
+
+        let latest_frame = Arc::new(Mutex::new(initial_frame));
+        let paused = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let lf = Arc::clone(&latest_frame);
+        let p_flag = Arc::clone(&paused);
+        let s_flag = Arc::clone(&stop_flag);
 
         if use_ffmpeg {
             let codec = pick_ffmpeg_codec(pref);
             let raw_mp4 = output_dir.join(format!("Rekaman_{}_video.mp4", stamp));
+            let wav_path = output_dir.join(format!("Rekaman_{}_audio.wav", stamp));
             let final_mp4 = output_dir.join(format!("Rekaman_{}.mp4", stamp));
 
             let x264_preset = match quality {
@@ -178,7 +190,7 @@ impl RecordingSession {
                 "-video_size",
                 &format!("{}x{}", enc_w, enc_h),
                 "-framerate",
-                &fps.to_string(),
+                &target_fps.to_string(),
                 "-i",
                 "-",
                 "-c:v",
@@ -220,28 +232,65 @@ impl RecordingSession {
                 .take()
                 .ok_or_else(|| "Gagal buka stdin FFmpeg".to_string())?;
 
-            let wav_clone = wav_path.clone();
+            let wav_spec = WavSpec {
+                channels: 1,
+                sample_rate: MIX_SAMPLE_RATE,
+                bits_per_sample: 16,
+                sample_format: SampleFormat::Int,
+            };
+            let mut wav_writer = WavWriter::create(&wav_path, wav_spec)
+                .map_err(|e| format!("Gagal buat WAV: {}", e))?;
+
             let final_clone = final_mp4.clone();
             let raw_clone = raw_mp4.clone();
+            let wav_clone = wav_path.clone();
 
             let worker = thread::Builder::new()
-                .name("ffmpeg-recorder".into())
+                .name("ffmpeg-cfr-recorder".into())
                 .spawn(move || {
-                    while let Ok(frame) = rx.recv() {
-                        if frame.width == enc_w && frame.height == enc_h {
-                            if stdin.write_all(&frame.data).is_err() {
-                                break;
-                            }
-                        } else {
-                            let resized =
-                                crate::compositor::resize_rgba_nearest(&frame, enc_w, enc_h);
-                            if stdin.write_all(&resized.data).is_err() {
+                    let frame_dur = Duration::from_secs_f64(1.0 / target_fps as f64);
+                    let mut next_tick = Instant::now();
+
+                    while !s_flag.load(Ordering::Relaxed) {
+                        if p_flag.load(Ordering::Relaxed) {
+                            let _ = audio_mixer.pull_mixed_i16(samples_per_frame);
+                            thread::sleep(Duration::from_millis(30));
+                            next_tick = Instant::now();
+                            continue;
+                        }
+
+                        let frame = lf.lock().ok().map(|g| Arc::clone(&*g));
+                        if let Some(frame) = frame {
+                            let write_ok = if frame.width == enc_w && frame.height == enc_h {
+                                stdin.write_all(&frame.data).is_ok()
+                            } else {
+                                let resized =
+                                    crate::compositor::resize_rgba_nearest(&frame, enc_w, enc_h);
+                                stdin.write_all(&resized.data).is_ok()
+                            };
+                            if !write_ok {
                                 break;
                             }
                         }
+
+                        let pcm = audio_mixer.pull_mixed_i16(samples_per_frame);
+                        for s in pcm {
+                            let _ = wav_writer.write_sample(s);
+                        }
+
+                        next_tick += frame_dur;
+                        let now = Instant::now();
+                        if next_tick > now {
+                            thread::sleep(next_tick - now);
+                        } else if now.duration_since(next_tick) > Duration::from_millis(250) {
+                            // Avoid burst catch-up if system stalled
+                            next_tick = now;
+                        }
                     }
+
                     drop(stdin);
                     let _ = child.wait();
+                    let _ = wav_writer.finalize();
 
                     if wav_clone.exists() {
                         let mut mux = Command::new("ffmpeg");
@@ -269,61 +318,91 @@ impl RecordingSession {
                 .map_err(|e| format!("Gagal buat thread recorder: {}", e))?;
 
             Ok(Self {
-                sender: Some(tx),
+                latest_frame,
+                paused,
+                stop_flag,
                 worker: Some(worker),
                 output_path: final_mp4,
-                wav_path,
                 backend_label: format!("FFmpeg ({})", codec),
-                uses_ffmpeg: true,
             })
         } else {
             let avi_path = output_dir.join(format!("Rekaman_{}.avi", stamp));
-            let mut writer = MjpegAviWriter::create(&avi_path, enc_w, enc_h, fps)
-                .map_err(|e| format!("Gagal buat file AVI ({}): {}", avi_path.display(), e))?;
+            let mut writer =
+                MjpegAviWriter::create(&avi_path, enc_w, enc_h, target_fps, MIX_SAMPLE_RATE)
+                    .map_err(|e| format!("Gagal buat file AVI ({}): {}", avi_path.display(), e))?;
 
             let worker = thread::Builder::new()
-                .name("avi-recorder".into())
+                .name("avi-cfr-recorder".into())
                 .spawn(move || {
-                    while let Ok(frame) = rx.recv() {
-                        if frame.width == enc_w && frame.height == enc_h {
-                            if writer.write_rgba_frame(&frame.data).is_err() {
-                                break;
-                            }
-                        } else {
-                            let resized =
-                                crate::compositor::resize_rgba_nearest(&frame, enc_w, enc_h);
-                            if writer.write_rgba_frame(&resized.data).is_err() {
+                    let frame_dur = Duration::from_secs_f64(1.0 / target_fps as f64);
+                    let mut next_tick = Instant::now();
+
+                    while !s_flag.load(Ordering::Relaxed) {
+                        if p_flag.load(Ordering::Relaxed) {
+                            let _ = audio_mixer.pull_mixed_i16(samples_per_frame);
+                            thread::sleep(Duration::from_millis(30));
+                            next_tick = Instant::now();
+                            continue;
+                        }
+
+                        let frame = lf.lock().ok().map(|g| Arc::clone(&*g));
+                        if let Some(frame) = frame {
+                            let write_res = if frame.width == enc_w && frame.height == enc_h {
+                                writer.write_rgba_frame(&frame.data)
+                            } else {
+                                let resized =
+                                    crate::compositor::resize_rgba_nearest(&frame, enc_w, enc_h);
+                                writer.write_rgba_frame(&resized.data)
+                            };
+                            if write_res.is_err() {
                                 break;
                             }
                         }
+
+                        let pcm = audio_mixer.pull_mixed_i16(samples_per_frame);
+                        if writer.write_audio_samples(&pcm).is_err() {
+                            break;
+                        }
+
+                        next_tick += frame_dur;
+                        let now = Instant::now();
+                        if next_tick > now {
+                            thread::sleep(next_tick - now);
+                        } else if now.duration_since(next_tick) > Duration::from_millis(250) {
+                            next_tick = now;
+                        }
                     }
+
                     let _ = writer.finalize();
                 })
                 .map_err(|e| format!("Gagal buat thread AVI: {}", e))?;
 
             Ok(Self {
-                sender: Some(tx),
+                latest_frame,
+                paused,
+                stop_flag,
                 worker: Some(worker),
                 output_path: avi_path,
-                wav_path,
-                backend_label: "Built-in MJPEG (.avi + .wav)".to_string(),
-                uses_ffmpeg: false,
+                backend_label: "Built-in MJPEG + Audio (.avi)".to_string(),
             })
         }
     }
 
-    pub fn push_frame(&self, frame: Arc<RgbaFrame>) {
-        if let Some(tx) = &self.sender {
-            let _ = tx.try_send(frame);
+    pub fn update_frame(&self, frame: Arc<RgbaFrame>) {
+        if let Ok(mut guard) = self.latest_frame.lock() {
+            *guard = frame;
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
     pub fn stop(mut self) -> PathBuf {
-        self.sender.take();
+        self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
-        let _ = self.uses_ffmpeg;
         self.output_path
     }
 }

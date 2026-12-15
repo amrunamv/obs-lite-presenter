@@ -29,7 +29,6 @@ pub struct ObsPresenterApp {
     rec_started_at: Option<Instant>,
     rec_paused_total: Duration,
     rec_pause_started: Option<Instant>,
-    last_rec_push: Instant,
 
     ffmpeg_available: bool,
     show_settings: bool,
@@ -64,6 +63,9 @@ impl ObsPresenterApp {
             config.selected_mic_idx,
             config.mic_muted,
             config.mic_gain,
+            config.desktop_audio_enabled,
+            config.desktop_muted,
+            config.desktop_gain,
         );
 
         let ffmpeg_available = has_ffmpeg();
@@ -84,7 +86,6 @@ impl ObsPresenterApp {
             rec_started_at: None,
             rec_paused_total: Duration::ZERO,
             rec_pause_started: None,
-            last_rec_push: Instant::now(),
             ffmpeg_available,
             show_settings: false,
             presentation_mode: false,
@@ -108,19 +109,20 @@ impl ObsPresenterApp {
         if self.recording.is_some() {
             return;
         }
-        let (w, h) = self
+        let initial_frame = self
             .last_composite
-            .as_ref()
-            .map(|f| (f.width, f.height))
-            .unwrap_or((1280, 720));
+            .clone()
+            .unwrap_or_else(|| Arc::new(RgbaFrame::solid(1280, 720, [18, 20, 24, 255])));
+
+        self.audio.begin_recording();
 
         match RecordingSession::start(
             &self.config.output_dir,
-            w,
-            h,
+            initial_frame,
             self.config.target_fps,
             self.config.encoder,
             self.config.quality_preset,
+            self.audio.mixer_handle(),
         ) {
             Ok(session) => {
                 if let Some(parent) = session.output_path.parent() {
@@ -129,7 +131,6 @@ impl ObsPresenterApp {
                         self.config.save();
                     }
                 }
-                let _ = self.audio.start_recording_wav(&session.wav_path);
                 let backend = session.backend_label.clone();
                 self.recording = Some(session);
                 self.rec_paused = false;
@@ -139,6 +140,7 @@ impl ObsPresenterApp {
                 self.set_toast(format!("Merekam via {}", backend));
             }
             Err(err) => {
+                self.audio.end_recording();
                 self.set_toast(format!("Gagal mulai rekam: {}", err));
             }
         }
@@ -146,8 +148,8 @@ impl ObsPresenterApp {
 
     fn stop_recording(&mut self) {
         if let Some(session) = self.recording.take() {
-            self.audio.stop_recording_wav();
             let path = session.stop();
+            self.audio.end_recording();
             self.rec_paused = false;
             self.rec_started_at = None;
             self.set_toast(format!("Rekaman disimpan: {}", path.display()));
@@ -155,9 +157,9 @@ impl ObsPresenterApp {
     }
 
     fn toggle_pause(&mut self) {
-        if self.recording.is_none() {
+        let Some(rec) = &self.recording else {
             return;
-        }
+        };
         if self.rec_paused {
             if let Some(p) = self.rec_pause_started.take() {
                 self.rec_paused_total += p.elapsed();
@@ -167,6 +169,7 @@ impl ObsPresenterApp {
             self.rec_pause_started = Some(Instant::now());
             self.rec_paused = true;
         }
+        rec.set_paused(self.rec_paused);
     }
 
     fn take_screenshot(&mut self) {
@@ -243,11 +246,7 @@ impl ObsPresenterApp {
 
         if let Some(rec) = &self.recording {
             if !self.rec_paused {
-                let interval = Duration::from_secs_f64(1.0 / self.config.target_fps.max(5) as f64);
-                if self.last_rec_push.elapsed() >= interval {
-                    rec.push_frame(Arc::clone(&composited));
-                    self.last_rec_push = Instant::now();
-                }
+                rec.update_frame(Arc::clone(&composited));
             }
         }
 
@@ -711,40 +710,14 @@ impl ObsPresenterApp {
                                         )
                                         .changed()
                                     {
-                                        self.audio.select_device(m.index);
+                                        self.audio.select_mic(m.index);
                                         self.config.save();
                                     }
                                 }
                             });
                     });
 
-                    ui.add_space(8.0);
-
-                    let level = self.audio.level();
-                    let (meter_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 14.0),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        meter_rect,
-                        3.0,
-                        egui::Color32::from_rgb(30, 34, 42),
-                    );
-                    let fill_w = meter_rect.width() * (level * 2.2).clamp(0.0, 1.0);
-                    let fill_color = if level > 0.65 {
-                        egui::Color32::from_rgb(239, 68, 68)
-                    } else if level > 0.35 {
-                        egui::Color32::from_rgb(234, 179, 8)
-                    } else {
-                        egui::Color32::from_rgb(34, 197, 94)
-                    };
-                    let fill_rect = egui::Rect::from_min_size(
-                        meter_rect.min,
-                        egui::vec2(fill_w, meter_rect.height()),
-                    );
-                    ui.painter().rect_filled(fill_rect, 3.0, fill_color);
-
-                    ui.add_space(8.0);
+                    draw_level_meter(ui, self.audio.mic_level());
 
                     ui.horizontal(|ui| {
                         let mute_txt = if self.config.mic_muted {
@@ -757,24 +730,64 @@ impl ObsPresenterApp {
                             .clicked()
                         {
                             self.config.mic_muted = !self.config.mic_muted;
-                            self.audio.set_muted(self.config.mic_muted);
+                            self.audio.set_mic_muted(self.config.mic_muted);
                             self.config.save();
                         }
                         ui.label("Gain:");
                         if ui
-                            .add(egui::Slider::new(&mut self.config.mic_gain, 0.0..=2.0))
+                            .add(egui::Slider::new(&mut self.config.mic_gain, 0.0..=2.0).show_value(false))
                             .changed()
                         {
-                            self.audio.set_gain(self.config.mic_gain);
+                            self.audio.set_mic_gain(self.config.mic_gain);
                             self.config.save();
                         }
                     });
 
                     ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.config.desktop_audio_enabled, "Audio Desktop (Speaker)")
+                            .changed()
+                        {
+                            self.audio.set_desktop_enabled(self.config.desktop_audio_enabled);
+                            self.config.save();
+                        }
+                    });
+
+                    draw_level_meter(ui, self.audio.desktop_level());
+
+                    ui.horizontal(|ui| {
+                        let d_mute = if self.config.desktop_muted {
+                            "Aktifkan"
+                        } else {
+                            "Bisukan"
+                        };
+                        if ui
+                            .selectable_label(self.config.desktop_muted, d_mute)
+                            .clicked()
+                        {
+                            self.config.desktop_muted = !self.config.desktop_muted;
+                            self.audio.set_desktop_muted(self.config.desktop_muted);
+                            self.config.save();
+                        }
+                        ui.label("Gain:");
+                        if ui
+                            .add(egui::Slider::new(&mut self.config.desktop_gain, 0.0..=2.0).show_value(false))
+                            .changed()
+                        {
+                            self.audio.set_desktop_gain(self.config.desktop_gain);
+                            self.config.save();
+                        }
+                    });
+
                     ui.label(
-                        egui::RichText::new(self.audio.status())
-                            .size(11.5)
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                        egui::RichText::new(format!(
+                            "{} | {}",
+                            self.audio.mic_status(),
+                            self.audio.desktop_status()
+                        ))
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
                     );
 
                     // Column 3: Controls (Kontrol Rekaman)
@@ -978,4 +991,22 @@ impl eframe::App for ObsPresenterApp {
         self.stop_recording();
         self.config.save();
     }
+}
+
+fn draw_level_meter(ui: &mut egui::Ui, level: f32) {
+    let (meter_rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(meter_rect, 3.0_f32, egui::Color32::from_rgb(30, 34, 42));
+    let fill_w = meter_rect.width() * (level * 2.2).clamp(0.0, 1.0);
+    let fill_color = if level > 0.65 {
+        egui::Color32::from_rgb(239, 68, 68)
+    } else if level > 0.35 {
+        egui::Color32::from_rgb(234, 179, 8)
+    } else {
+        egui::Color32::from_rgb(34, 197, 94)
+    };
+    let fill_rect =
+        egui::Rect::from_min_size(meter_rect.min, egui::vec2(fill_w, meter_rect.height()));
+    ui.painter().rect_filled(fill_rect, 3.0_f32, fill_color);
 }
