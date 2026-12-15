@@ -421,7 +421,7 @@ impl ObsPresenterApp {
                             ui.painter().rect_stroke(
                                 ov_rect,
                                 4.0,
-                                egui::Stroke::new(2.0, egui::Color32::from_rgb(56, 189, 248)),
+                                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(56, 189, 248)),
                                 egui::StrokeKind::Outside,
                             );
                         }
@@ -443,7 +443,7 @@ impl ObsPresenterApp {
                                 egui::Frame::popup(ui.style())
                                     .fill(egui::Color32::from_rgba_unmultiplied(20, 23, 29, 235))
                                     .stroke(egui::Stroke::new(
-                                        1.0,
+                                        1.0_f32,
                                         egui::Color32::from_rgb(51, 65, 85),
                                     ))
                                     .show(ui, |ui| {
